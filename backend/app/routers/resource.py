@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 
 from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
 from app.services import service_for
+from app.services.errors import ActionConflict
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
@@ -94,5 +95,27 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    try:
+        entry, message = service.run_action(entry_id, payload.action.strip())
+    except ActionConflict as conflict:
+        raise HTTPException(status_code=409, detail=str(conflict))
     return ActionResult(ok=entry is not None, message=message, entry=entry)
+
+
+@router.post("/{module}/{entry_id}/reopen", response_model=ActionResult)
+def reopen_entry(module: str, entry_id: int, payload: EntryPayload) -> ActionResult:
+    """管理员重新发布：生成新的规则申请与发布编号，旧发布保持已撤回/已替代。"""
+    service = require_service(module)
+    reopen = getattr(service, "reopen", None)
+    if reopen is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY}不支持重新发布")
+    try:
+        entry, message = reopen(entry_id, payload.values)
+    except ActionConflict as conflict:
+        raise HTTPException(status_code=409, detail=str(conflict))
+    if entry is None:
+        raise HTTPException(status_code=422, detail=message)
+    return ActionResult(
+        ok=True, message=message,
+        entry=dict(entry, 替代记录=entry_id),
+    )

@@ -9,6 +9,9 @@ import sqlite3
 
 from app.seed import SEED_ROWS
 
+# 仅由领域服务读写的内部台账，不出现在业务模块列表和运营概览中。
+INTERNAL_MODULES = frozenset({"rule_publication", "rule_revoke", "endpoint_credit"})
+
 
 class Store:
     def __init__(self):
@@ -16,32 +19,58 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
         with closing(self.connect()) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
-            )
-            db.executemany(
-                "INSERT OR IGNORE INTO modules VALUES (?,?)",
-                [
-                    (name, json.dumps(rows, ensure_ascii=False))
-                    for name, rows in SEED_ROWS.items()
-                ],
-            )
+            self._ensure(db)
 
     def connect(self):
-        return sqlite3.connect(self.path, timeout=10)
+        return sqlite3.connect(self.path, timeout=10, isolation_level=None)
+
+    @staticmethod
+    def _ensure(db):
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
+        )
+        db.executemany(
+            "INSERT OR IGNORE INTO modules VALUES (?,?)",
+            [
+                (name, json.dumps(rows, ensure_ascii=False))
+                for name, rows in SEED_ROWS.items()
+            ],
+        )
+
+    @staticmethod
+    def _save(db, name, records):
+        db.execute(
+            "INSERT INTO modules(name,records) VALUES (?,?) "
+            "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+            (name, json.dumps(records, ensure_ascii=False)),
+        )
 
     @contextmanager
     def edit(self, module):
         with closing(self.connect()) as db, db:
+            self._ensure(db)
             db.execute("BEGIN IMMEDIATE")
             records = self.read(db, module)
             token = self.active.set((db, module, records))
             try:
                 yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                self._save(db, module, records)
+            finally:
+                self.active.reset(token)
+
+    @contextmanager
+    def edit_many(self, *modules):
+        """在同一个写事务里打开多个模块，用于发布/撤回等跨表终态变更。"""
+        names = tuple(dict.fromkeys(modules))
+        with closing(self.connect()) as db, db:
+            self._ensure(db)
+            db.execute("BEGIN IMMEDIATE")
+            records = {name: self.read(db, name) for name in names}
+            token = self.active.set((db, None, records))
+            try:
+                yield records
+                for name in names:
+                    self._save(db, name, records[name])
             finally:
                 self.active.reset(token)
 
@@ -59,6 +88,10 @@ class Store:
         active = self.active.get()
         if active:
             db, current, records = active
+            if isinstance(records, dict):
+                if module in records:
+                    return records[module]
+                return self.read(db, module)
             return records if module == current else self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
@@ -72,6 +105,8 @@ class Store:
             for key, encoded in db.execute(
                 "SELECT name, records FROM modules ORDER BY name"
             ):
+                if key not in SEED_ROWS:
+                    continue
                 rows = json.loads(encoded)
                 modules.append(
                     dict(
